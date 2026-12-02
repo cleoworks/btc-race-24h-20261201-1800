@@ -117,11 +117,9 @@ function buy(notionalRaw: bigint, maxSlippageBps: number): OrderInput {
   return { side: "buy", symbol: SYMBOL, notional_quote_units: notionalRaw, max_slippage_bps: maxSlippageBps };
 }
 
-// Iter-9 (kritik iter-8 §3): varian campuran — kaki 100% iter-8 tidak
-// tervalidasi fresh + premis CLV terbantah di populasi + ekor memburuk 2x.
-// Kuat -> 50% kas (bukan 100%); lemah -> 25% kas; tengah -> 50% kas.
-// (state.latest = bar saat ini, sudah diterapkan shim sebelum onBatch
-// dipanggil).
+// Iter-8 (DN r6): first-leg notional ∝ CLV bar entri (state.latest = bar
+// saat ini, sudah diterapkan shim sebelum onBatch dipanggil).
+// CLV >= 0,986 -> 100% kas; CLV <= 0,748 -> 25% kas; tengah -> 50% kas.
 // h == l -> CLV 0,5 (definisi bench) — dan 0,5 <= lo 0,748, jadi bar datar
 // -> 25% kas (BUKAN 50%: "tengah" adalah 0,748 < CLV < 0,986).
 // Karena itu fallback 0,5 dilewatkan perbandingan yang SAMA, bukan cabang
@@ -133,7 +131,7 @@ function firstLegNotional(state: BarsState, close: bigint): bigint {
   const l = BigInt(bar.l);
   const num = h > l ? (close - l) * CLV_SCALE : CLV_SCALE / 2n;
   const den = h > l ? h - l : 1n;
-  if (num >= CLV_HI_NUM * den) return state.cash / 2n; // iter-9: kuat -> 50%
+  if (num >= CLV_HI_NUM * den) return state.cash;
   if (num <= CLV_LO_NUM * den) return state.cash / 4n;
   return state.cash / 2n;
 }
