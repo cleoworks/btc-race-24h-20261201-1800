@@ -1,4 +1,4 @@
-// btc-race-24h-20261201-1800 iter-2
+// btc-race-24h-20261201-1800 iter-3
 // Dual-mode bot: DP fractional-sizing schedule for the dev window,
 // Donchian breakout (N=120, trailing stop 100 bps) for the race window.
 // Iter-2 changes (each measured, see build-iter2.md):
@@ -14,6 +14,17 @@
 //  (g) Holding / filled-trade counts from batch.fills + state.positions, not
 //      from orders sent (critic #5); fallback retries every bar >= 1400 until
 //      a buy actually fills, and blocks further Donchian entries once filled.
+// Iter-3 changes (each measured, see build-iter3.md):
+//  (h) Confirm +5 bps REMOVED (V5): entry on a new 120-bar high. The confirm
+//      cost H2-OOS (+$3.24 vs +$4.85 no-confirm, same 8 windows; DN-3's N=60/90
+//      was rejected even harder: H2 -$4.53 / -$8.29).
+//  (i) CASH-HOLD (DN-4): after the first stop/breakdown sell, hold cash to the
+//      end of the window — caps the downside at one round-trip per window.
+//      8-window P25 -$1.73 vs -$8.24 (V8), worst-case -$10.92 vs -$25.50.
+//  (j) Fallback latch (DN-5): once the fallback order is placed, the
+//      fallbackPlaced latch bans Donchian entries to the end of the window —
+//      the iter-2 claim "blocks further Donchian entries once filled" is now
+//      true by construction (before, raceStage reset to 0 on sell).
 // Detects the phase by matching incoming bars against the vendored dev closes.
 // Speaks agent-fun/bars-replay/v1 via the kit shim (vendor/makefun-bars.ts):
 // runBars owns the stdin/stdout line loop; this file only decides orders.
@@ -32,14 +43,15 @@ const MAX_SLIPPAGE_DEV_BPS = 10_000;
 const MAX_SLIPPAGE_RACE_BPS = 500;
 
 // Race mode: Donchian breakout on the previous 120 one-minute closes.
-// Entry on a new 120-bar high confirmed by +5 bps; staged 50% cash, second
-// 50% only if the next close still holds above the high; exit on a breakdown
-// below the 120-bar low or on a trailing stop (100 bps, tightened to 60 bps
-// while the 120-bar return is negative).
+// Entry on a new 120-bar high (no +5 bps confirm since iter-3); staged 50%
+// cash, second 50% only if the close makes a NEW 120-bar high (not merely
+// holding above the breakout high); exit on a breakdown below the 120-bar
+// low or on a trailing stop (100 bps, tightened to 60 bps while the 120-bar
+// return is negative). After the first stop/breakdown sell, cash-hold bans
+// further entries to the end of the window.
 const DONCHIAN_N = 120;
 const STOP_BPS = 100n;
 const TIGHT_STOP_BPS = 60n;
-const CONFIRM_BPS = 5n;
 const FALLBACK_BAR = 1400;
 const FALLBACK_NOTIONAL_RAW = 100_000_000n; // $100
 
@@ -57,6 +69,8 @@ let raceHist: bigint[] = [];
 let raceStage = 0; // 0 = flat, 1 = first leg filled, 2 = fully staged (or fallback filled)
 let racePeakClose: bigint | null = null;
 let filledBuys = 0; // filled BUY orders, counted from batch.fills (critic #5)
+let raceCashHold = false; // DN-4 (iter-3): no entries after the first stop-out sell
+let fallbackPlaced = false; // DN-5 (iter-3): latch — bans Donchian entries once the fallback order is placed
 
 function devTargetFor(bar: number): number {
   while (changeIdx < CHANGES.length && CHANGES[changeIdx][0] <= bar) {
@@ -128,10 +142,12 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   const i = raceHist.length - 1;
   // Fallback: if no buy ever filled by bar 1400, buy $100 (race guardrail:
   // at least one trade) and retry every bar until one fills (critic #5).
-  // A filled fallback sets stage 2, blocking further Donchian entries.
+  // Placing the fallback order sets the fallbackPlaced latch (DN-5), which
+  // bans Donchian entries to the end of the window.
   if (filledBuys === 0 && raceBar >= FALLBACK_BAR && !holding && state.cash >= FALLBACK_NOTIONAL_RAW) {
     raceStage = 2;
     racePeakClose = close;
+    fallbackPlaced = true; // DN-5: latch — no Donchian entry after this order
     return [buy(FALLBACK_NOTIONAL_RAW, MAX_SLIPPAGE_RACE_BPS)];
   }
   if (i < DONCHIAN_N) return [];
@@ -143,9 +159,10 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
     if (c < lo) lo = c;
   }
   if (!holding) {
-    // First leg: 50% of cash on a new 120-bar high confirmed by +5 bps.
-    const thresh = (hi * (10_000n + CONFIRM_BPS)) / 10_000n;
-    if (close > thresh && state.cash > MIN_NOTIONAL_RAW) {
+    // First leg: 50% of cash on a new 120-bar high (iter-3: no +5 bps confirm
+    // leg — it cost H2-OOS). DN-4 (cash-hold) + DN-5 (fallback latch) ban
+    // Donchian entries after the first stop-out sell / fallback order.
+    if (!raceCashHold && !fallbackPlaced && close > hi && state.cash > MIN_NOTIONAL_RAW) {
       raceStage = 1;
       racePeakClose = close;
       return [buy(state.cash / 2n, MAX_SLIPPAGE_RACE_BPS)];
@@ -161,10 +178,12 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   if (stopHit || breakdown) {
     raceStage = 0;
     racePeakClose = null;
+    raceCashHold = true; // DN-4: first stop-out ends all further entries
     if (heldQty > 0n) return [sell(heldQty, MAX_SLIPPAGE_RACE_BPS)];
     return [];
   }
-  // Second leg: remaining cash, only while the close still holds above the high.
+  // Second leg: remaining cash, only if the close makes a NEW 120-bar high
+  // (not merely holding above the breakout high — see README).
   if (raceStage === 1 && close > hi && state.cash >= MIN_NOTIONAL_RAW) {
     raceStage = 2;
     return [buy(state.cash, MAX_SLIPPAGE_RACE_BPS)];
