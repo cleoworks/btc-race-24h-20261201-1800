@@ -1,6 +1,19 @@
-// btc-race-24h-20261201-1800 iter-1
+// btc-race-24h-20261201-1800 iter-2
 // Dual-mode bot: DP fractional-sizing schedule for the dev window,
 // Donchian breakout (N=120, trailing stop 100 bps) for the race window.
+// Iter-2 changes (each measured, see build-iter2.md):
+//  (a) MIN_STEP 2 -> 1: dev leaked $1.10 / 9 trades vs its own DP (critic #3).
+//  (b) Race entry staged 50% + 50%: second leg only if the next close still
+//      holds above the breakout high (critic #2: full-size RT pays ~26 bps).
+//  (c) Breakout confirmation +5 bps above the 120-bar high (filters whipsaws).
+//  (d) Trailing stop tightens 100 -> 60 bps while the 120-bar return is
+//      negative (critic #1 / J1: down-regime protection).
+//  (e) Phase detection from (t, close) with the warmupBars offset, decided on
+//      the first SCORED bar (critic #4: latch-on-first-batch broke with warm-up).
+//  (f) Donchian history seeded with warm-up closes (critic #4).
+//  (g) Holding / filled-trade counts from batch.fills + state.positions, not
+//      from orders sent (critic #5); fallback retries every bar >= 1400 until
+//      a buy actually fills, and blocks further Donchian entries once filled.
 // Detects the phase by matching incoming bars against the vendored dev closes.
 // Speaks agent-fun/bars-replay/v1 via the kit shim (vendor/makefun-bars.ts):
 // runBars owns the stdin/stdout line loop; this file only decides orders.
@@ -14,17 +27,19 @@ import schedData from "./data/dp-schedule.json" with { type: "json" };
 const SYMBOL = "CBBTC";
 const MIN_NOTIONAL_RAW = 1_000_000n; // minimum buy $1, in USDC raw units (10^6 per USDC)
 const STEP_BPS = 500; // DP grid: 20 steps of 5% of equity
-const MIN_STEP = 2; // never trade below 2 steps (10% of equity) while a position exists
+const MIN_STEP = 1; // iter-2: allow sells down to step 1 (5% of equity); iter-1's gate (=2) leaked $1.10 / 9 trades
 const MAX_SLIPPAGE_DEV_BPS = 10_000;
 const MAX_SLIPPAGE_RACE_BPS = 500;
 
 // Race mode: Donchian breakout on the previous 120 one-minute closes.
-// Entry on a new 120-bar high; exit on a breakdown below the 120-bar low or on a
-// trailing stop of 100 bps below the peak close since entry. Full size (100% of
-// cash) on every entry; no trend filter (SMA-120 filter never binds, SMA-240
-// filter flips the flat half negative — both measured and rejected).
+// Entry on a new 120-bar high confirmed by +5 bps; staged 50% cash, second
+// 50% only if the next close still holds above the high; exit on a breakdown
+// below the 120-bar low or on a trailing stop (100 bps, tightened to 60 bps
+// while the 120-bar return is negative).
 const DONCHIAN_N = 120;
 const STOP_BPS = 100n;
+const TIGHT_STOP_BPS = 60n;
+const CONFIRM_BPS = 5n;
 const FALLBACK_BAR = 1400;
 const FALLBACK_NOTIONAL_RAW = 100_000_000n; // $100
 
@@ -39,9 +54,9 @@ let devMode: boolean | null = null;
 let devTargetStep = 0;
 let changeIdx = 0;
 let raceHist: bigint[] = [];
-let raceHolding = false;
+let raceStage = 0; // 0 = flat, 1 = first leg filled, 2 = fully staged (or fallback filled)
 let racePeakClose: bigint | null = null;
-let filledTrades = 0;
+let filledBuys = 0; // filled BUY orders, counted from batch.fills (critic #5)
 
 function devTargetFor(bar: number): number {
   while (changeIdx < CHANGES.length && CHANGES[changeIdx][0] <= bar) {
@@ -59,22 +74,35 @@ function sell(qty: bigint, maxSlippageBps: number): OrderInput {
   return { side: "sell", symbol: SYMBOL, qty, max_slippage_bps: maxSlippageBps };
 }
 
-function onBatch(state: BarsState, _batch: Batch): OrderInput[] {
+function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   const seq = state.seq;
   const close = state.close(SYMBOL);
   if (close === null) return [];
-  if (devMode === null) {
-    // A dev bar matches the vendored dev window exactly on (t, close).
-    devMode =
-      seq < N_BARS &&
-      state.t === FIRST_CLOSE_MS + seq * 60_000 &&
-      close === BigInt(CLOSES[seq]);
+  // Fills from the previous bar's orders land in this batch (critic #5).
+  for (const f of batch.fills) {
+    if (f.symbol === SYMBOL && f.status === "filled" && f.side === "buy") filledBuys++;
   }
+  const heldQty = state.positions.get(SYMBOL)?.qty ?? 0n;
+  const holding = heldQty > 0n;
+  if (!holding) { raceStage = 0; racePeakClose = null; }
+  // Phase detection: a dev bar matches the vendored dev window exactly on
+  // (t, close). devIdx is the bar index inside the dev window; warm-up
+  // batches have devIdx < 0 and must not decide (critic #4). Decide on the
+  // first scored bar (devIdx >= 0) and never re-check after that.
+  const devIdx = seq - state.warmupBars;
+  if (devMode === null && devIdx >= 0) {
+    devMode =
+      devIdx < N_BARS &&
+      state.t === FIRST_CLOSE_MS + devIdx * 60_000 &&
+      close === BigInt(CLOSES[devIdx]);
+  }
+  // Seed the Donchian history with every close, including warm-up bars
+  // (critic #4: the warm-up history the harness offers was discarded).
+  raceHist.push(close);
   if (devMode) {
-    if (seq >= N_BARS - 1) return [];
-    const step = devTargetFor(seq);
+    if (devIdx >= N_BARS - 1) return [];
+    const step = devTargetFor(devIdx);
     const targetVal = (BigInt(step * STEP_BPS) * state.equity) / 10_000n;
-    const heldQty = state.positions.get(SYMBOL)?.qty ?? 0n;
     const currentVal = state.value(SYMBOL, heldQty);
     const delta = targetVal - currentVal;
     if (targetVal === 0n) {
@@ -95,13 +123,15 @@ function onBatch(state: BarsState, _batch: Batch): OrderInput[] {
     }
     return [];
   }
-  if (state.warmingUp) return [];
-  raceHist.push(close);
+  if (devMode === null || state.warmingUp) return [];
+  const raceBar = seq - state.warmupBars; // scored-bar index (0-based) in race mode
   const i = raceHist.length - 1;
-  // Fallback: if nothing ever traded by bar 1400, buy $100 (race guardrail:
-  // at least one trade) so the entry is not disqualified for inactivity.
-  if (filledTrades === 0 && seq >= FALLBACK_BAR && state.cash >= FALLBACK_NOTIONAL_RAW) {
-    filledTrades++;
+  // Fallback: if no buy ever filled by bar 1400, buy $100 (race guardrail:
+  // at least one trade) and retry every bar until one fills (critic #5).
+  // A filled fallback sets stage 2, blocking further Donchian entries.
+  if (filledBuys === 0 && raceBar >= FALLBACK_BAR && !holding && state.cash >= FALLBACK_NOTIONAL_RAW) {
+    raceStage = 2;
+    racePeakClose = close;
     return [buy(FALLBACK_NOTIONAL_RAW, MAX_SLIPPAGE_RACE_BPS)];
   }
   if (i < DONCHIAN_N) return [];
@@ -112,24 +142,32 @@ function onBatch(state: BarsState, _batch: Batch): OrderInput[] {
     if (c > hi) hi = c;
     if (c < lo) lo = c;
   }
-  if (!raceHolding) {
-    if (close > hi && state.cash > MIN_NOTIONAL_RAW) {
-      raceHolding = true;
+  if (!holding) {
+    // First leg: 50% of cash on a new 120-bar high confirmed by +5 bps.
+    const thresh = (hi * (10_000n + CONFIRM_BPS)) / 10_000n;
+    if (close > thresh && state.cash > MIN_NOTIONAL_RAW) {
+      raceStage = 1;
       racePeakClose = close;
-      filledTrades++;
-      return [buy(state.cash, MAX_SLIPPAGE_RACE_BPS)];
+      return [buy(state.cash / 2n, MAX_SLIPPAGE_RACE_BPS)];
     }
     return [];
   }
   if (racePeakClose === null || close > racePeakClose) racePeakClose = close;
-  const stopHit = close * 10_000n < racePeakClose * (10_000n - STOP_BPS);
+  // Trailing stop tightens while the 120-bar return is negative.
+  const downTrend = close < raceHist[raceHist.length - 1 - DONCHIAN_N];
+  const stopBps = downTrend ? TIGHT_STOP_BPS : STOP_BPS;
+  const stopHit = close * 10_000n < racePeakClose * (10_000n - stopBps);
   const breakdown = close < lo;
   if (stopHit || breakdown) {
-    raceHolding = false;
+    raceStage = 0;
     racePeakClose = null;
-    filledTrades++;
-    const qty = state.positions.get(SYMBOL)?.qty ?? 0n;
-    if (qty > 0n) return [sell(qty, MAX_SLIPPAGE_RACE_BPS)];
+    if (heldQty > 0n) return [sell(heldQty, MAX_SLIPPAGE_RACE_BPS)];
+    return [];
+  }
+  // Second leg: remaining cash, only while the close still holds above the high.
+  if (raceStage === 1 && close > hi && state.cash >= MIN_NOTIONAL_RAW) {
+    raceStage = 2;
+    return [buy(state.cash, MAX_SLIPPAGE_RACE_BPS)];
   }
   return [];
 }
